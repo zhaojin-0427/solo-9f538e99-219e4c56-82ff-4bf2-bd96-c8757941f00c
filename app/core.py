@@ -24,8 +24,9 @@ from __future__ import annotations
 import itertools
 import re
 import string
+import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .sms import count_segments
@@ -65,7 +66,12 @@ class Slot:
 
 @dataclass
 class Trial:
-    """A solved trial draft with its frozen wording and current groups."""
+    """A solved trial draft with its frozen wording and current groups.
+
+    ``groups`` is an insertion-ordered mapping that may only be read/written
+    under ``lock``; every use case takes that lock so a concurrent append can
+    never be observed half-applied.
+    """
 
     id: str
     template: str
@@ -74,6 +80,7 @@ class Trial:
     choices: dict[str, int]           # slot name -> chosen option index (0 = default)
     groups: dict[str, dict[str, str]]  # group id -> placeholder values, insertion ordered
     created_at: str
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -242,21 +249,36 @@ def optimize_wording(
 # ---------------------------------------------------------------------------
 
 _TRIALS: dict[str, Trial] = {}
+_STORE_LOCK = threading.Lock()
 
 
 def reset_store() -> None:
     """Drop all trials (test helper)."""
-    _TRIALS.clear()
+    with _STORE_LOCK:
+        _TRIALS.clear()
 
 
 def _get_trial(trial_id: str) -> Trial:
-    trial = _TRIALS.get(trial_id)
+    with _STORE_LOCK:
+        trial = _TRIALS.get(trial_id)
     if trial is None:
         raise DomainError(404, "trial_not_found", f"trial {trial_id!r} not found")
     return trial
 
 
+def _groups_snapshot(trial: Trial) -> list[tuple[str, dict[str, str]]]:
+    """Copy the committed group list in insertion order under the trial lock.
+
+    Callers measure this snapshot afterwards, outside the lock, so a send
+    list started before a concurrent append keeps that append out of this
+    run while still letting the append commit promptly.
+    """
+    with trial.lock:
+        return [(gid, dict(values)) for gid, values in trial.groups.items()]
+
+
 def _trial_view(trial: Trial) -> dict:
+    groups = _groups_snapshot(trial)
     return {
         "trial_id": trial.id,
         "template": trial.template,
@@ -274,7 +296,7 @@ def _trial_view(trial: Trial) -> dict:
             for slot in trial.slots
         },
         "rewrites": sum(1 for slot in trial.slots if trial.choices[slot.name] != 0),
-        "groups": [_group_result(trial, gid, values) for gid, values in trial.groups.items()],
+        "groups": [_group_result(trial, gid, values) for gid, values in groups],
         "created_at": trial.created_at,
     }
 
@@ -303,7 +325,8 @@ def create_trial(template: str, slots: list[Slot], segment_limit: int, groups: l
         groups={g["id"]: dict(g["values"]) for g in groups},
         created_at=datetime.now(timezone.utc).isoformat(),
     )
-    _TRIALS[trial.id] = trial
+    with _STORE_LOCK:
+        _TRIALS[trial.id] = trial
     return _trial_view(trial)
 
 
@@ -312,24 +335,37 @@ def get_trial_view(trial_id: str) -> dict:
 
 
 def append_groups(trial_id: str, groups: list[dict]) -> dict:
-    """Record additional passenger groups on an existing trial."""
+    """Record additional passenger groups on an existing trial.
+
+    The whole request is validated as one batch against the committed group
+    list and only then applied, all under the trial lock.  A colliding id
+    therefore rejects the batch atomically (409 ``group_exists``) and leaves
+    the group list untouched, so a concurrent batch that shares one new id
+    still succeeds in full.  Wording is frozen: appended groups are measured
+    with the trial's existing choices ("frozen wording").
+    """
     trial = _get_trial(trial_id)
-    _validate_groups(groups, existing_ids=set(trial.groups))
-    added = []
-    for group in groups:
-        trial.groups[group["id"]] = dict(group["values"])
-        added.append(_group_result(trial, group["id"], trial.groups[group["id"]]))
-    return {"trial_id": trial.id, "added": added, "total_groups": len(trial.groups)}
+    with trial.lock:
+        _validate_groups(groups, existing_ids=set(trial.groups))
+        pending = {group["id"]: dict(group["values"]) for group in groups}
+        # Commit all or nothing: the batch is visible as one unit.
+        trial.groups.update(pending)
+        added = [_group_result(trial, gid, values) for gid, values in pending.items()]
+        total = len(trial.groups)
+    return {"trial_id": trial.id, "added": added, "total_groups": total}
 
 
 def get_send_list(trial_id: str) -> dict:
-    """Build the send list with the trial's frozen wording.
+    """Build the send list from one committed group snapshot.
 
-    The whole list is refused (409) when any current group exceeds the
-    trial's segment limit.
+    The whole list is refused (409) when any group in that snapshot exceeds
+    the trial's segment limit.  The snapshot is taken up front, so an append
+    that commits while this call is still composing messages does not leak
+    into this run; the next send list will include it.
     """
     trial = _get_trial(trial_id)
-    results = [_group_result(trial, gid, values) for gid, values in trial.groups.items()]
+    groups = _groups_snapshot(trial)
+    results = [_group_result(trial, gid, values) for gid, values in groups]
     over_limit = [
         {"group_id": r["group_id"], "segments": r["segments"], "segment_limit": trial.segment_limit}
         for r in results

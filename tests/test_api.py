@@ -140,6 +140,59 @@ class TestApi(unittest.TestCase):
         self.assertEqual(payload["code"], "segment_limit_exceeded")
         self.assertEqual([g["group_id"] for g in payload["over_limit"]], ["G9"])
 
+    def test_append_batch_rejected_atomically_on_collision(self):
+        tid = self.client.post("/trials", json=BODY).json()["trial_id"]
+        # A batch mixing a valid new id with a colliding one must record
+        # nothing at all and answer 409 for the whole batch.
+        resp = self.client.post(
+            f"/trials/{tid}/groups",
+            json={
+                "groups": [
+                    {
+                        "id": "G_new",
+                        "values": {"shift": "S", "meeting_point": "M", "departure_time": "1"},
+                    },
+                    {
+                        "id": "G1",
+                        "values": {"shift": "S", "meeting_point": "M", "departure_time": "2"},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["code"], "group_exists")
+        ids = [
+            m["group_id"]
+            for m in self.client.get(f"/trials/{tid}/send-list").json()["messages"]
+        ]
+        self.assertEqual(ids, ["G1", "G2"])
+
+    def test_append_after_previous_batch_committed(self):
+        tid = self.client.post("/trials", json=BODY).json()["trial_id"]
+        first = self.client.post(
+            f"/trials/{tid}/groups",
+            json={
+                "groups": [
+                    {"id": "GN", "values": {"shift": "N", "meeting_point": "M", "departure_time": "1"}}
+                ]
+            },
+        )
+        self.assertEqual(first.status_code, 201)
+        second = self.client.post(
+            f"/trials/{tid}/groups",
+            json={
+                "groups": [
+                    {"id": "GN", "values": {"shift": "N", "meeting_point": "M", "departure_time": "1"}}
+                ]
+            },
+        )
+        self.assertEqual(second.status_code, 409)
+        ids = [
+            m["group_id"]
+            for m in self.client.get(f"/trials/{tid}/send-list").json()["messages"]
+        ]
+        self.assertEqual(ids, ["G1", "G2", "GN"])
+
     def test_no_solution(self):
         body = {
             "template": "{shift} {meeting_point} {departure_time} {note}",

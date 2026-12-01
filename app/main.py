@@ -34,8 +34,11 @@ app = FastAPI(
         "rewrite candidates), plus the passenger groups' actual values and a "
         "unified segment limit (1 or 2). The service picks one shared wording "
         "with the fewest rewritten slots that keeps every group within the "
-        "limit, counts GSM-7 / UTF-16 segments, lets you append groups later, "
-        "and refuses the whole send list if any group overflows."
+        "limit, counts GSM-7 / UTF-16 segments, lets you append groups later "
+        "(each append batch is committed atomically: one colliding group id "
+        "rejects the whole batch with 409), and refuses the whole send list if "
+        "any group overflows. A send list works from one committed snapshot, "
+        "so appends that land while it is composing appear on the next one."
     ),
 )
 
@@ -103,14 +106,18 @@ def get_trial(trial_id: str) -> dict:
     "/trials/{trial_id}/groups",
     status_code=201,
     response_model=AppendResult,
-    responses={**NOT_FOUND, 409: {"description": "Group id already exists"}},
+    responses={**NOT_FOUND, 409: {"description": "Group id already exists; whole batch rejected"}},
     tags=["drafting"],
     summary="Append passenger groups (补录)",
 )
 def append_groups(trial_id: str, body: GroupsAppend) -> dict:
-    """Add groups after the trial. Each added group is measured against the
-    trial's frozen wording; the ``within_limit`` flag warns about overflow,
-    which is enforced when the send list is requested."""
+    """Add groups after the trial as one atomic batch.
+
+    Each added group is measured against the trial's frozen wording; the
+    ``within_limit`` flag warns about overflow, which is enforced when the
+    send list is requested.  If any id in the batch already exists, the whole
+    batch is rejected with 409 and none of its groups are recorded.
+    """
     groups: list[GroupIn] = body.groups
     return core.append_groups(
         trial_id,
@@ -126,8 +133,10 @@ def append_groups(trial_id: str, body: GroupsAppend) -> dict:
     summary="Build the send list (待发清单)",
 )
 def get_send_list(trial_id: str) -> dict:
-    """Generate message bodies and segment counts for all current groups
-    using the trial's frozen wording.  If any group exceeds the segment
-    limit the whole list is refused with 409 and the offending group ids.
+    """Generate message bodies and segment counts for all groups committed
+    when the request starts, using the trial's frozen wording.  If any group
+    exceeds the segment limit the whole list is refused with 409 and the
+    offending group ids.  Appends committed while this call runs are not
+    mixed in; they appear on the next send list.
     """
     return core.get_send_list(trial_id)

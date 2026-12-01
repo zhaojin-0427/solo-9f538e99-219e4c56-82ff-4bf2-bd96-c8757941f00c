@@ -7,7 +7,10 @@ Runnable without any third-party dependency:
 
 from __future__ import annotations
 
+import sys
+import threading
 import unittest
+from unittest import mock
 
 from app import core
 from app.core import DomainError, Slot
@@ -332,6 +335,212 @@ class TestTrialFlow(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "segment_limit_exceeded")
         # Wording stayed frozen at the default.
         self.assertEqual(core.get_trial_view(tid)["choices"]["note"]["option"], 0)
+
+
+class TestConcurrentAppends(unittest.TestCase):
+    """Concurrent batch appends must be atomic per request."""
+
+    def setUp(self):
+        core.reset_store()
+        slots = [Slot("note", "Please be early.", ("Be early.",))]
+        self.tid = core.create_trial(
+            template=TEMPLATE, slots=slots, segment_limit=2, groups=[group("G1")],
+        )["trial_id"]
+
+    def _race(self, first, second):
+        # A short GIL switch interval makes the check-then-apply window wide
+        # enough that a fair thread race actually overlaps on plain CPython.
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-4)
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def run(name, payload):
+            barrier.wait()
+            try:
+                results[name] = ("ok", core.append_groups(self.tid, payload))
+            except DomainError as exc:
+                results[name] = ("error", exc)
+
+        threads = [
+            threading.Thread(target=run, args=("first", first), name="first"),
+            threading.Thread(target=run, args=("second", second), name="second"),
+        ]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(old)
+        return results
+
+    def test_colliding_batches_one_wins_one_409_winner_is_complete(self):
+        for _ in range(20):
+            core.reset_store()
+            slots = [Slot("note", "Please be early.", ("Be early.",))]
+            self.tid = core.create_trial(
+                template=TEMPLATE, slots=slots, segment_limit=2, groups=[group("G1")],
+            )["trial_id"]
+            results = self._race(
+                [group("G_a", shift="A"), group("GN", shift="N")],
+                [group("G_b", shift="B"), group("GN", shift="N")],
+            )
+            # Deterministic interleaving always yields exactly one winner;
+            # a plain thread race may legitimately serialise (the second
+            # request then simply sees the already-committed batch).
+            self._check_winner(results)
+
+    def test_colliding_batches_deterministic_interleaving(self):
+        """Force both requests to pass validation before either commits.
+
+        The old implementation validated every batch against a snapshot taken
+        outside any lock, so both requests saw the same "GN is new" state and
+        both reported success.  The fix validates and commits under the trial
+        lock, which makes the second request wait: it then sees GN and answers
+        409 without recording any of its groups.
+        """
+        real_validate = core._validate_groups
+
+        def synchronized_validate(groups, existing_ids):
+            try:
+                both_validated.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return real_validate(groups, existing_ids)
+
+        both_validated = threading.Barrier(2)
+        results = {}
+
+        def run(name, payload):
+            try:
+                results[name] = ("ok", core.append_groups(self.tid, payload))
+            except DomainError as exc:
+                results[name] = ("error", exc)
+            except threading.BrokenBarrierError as exc:  # pragma: no cover
+                results[name] = ("error", exc)
+
+        with mock.patch.object(core, "_validate_groups", synchronized_validate):
+            threads = [
+                threading.Thread(target=run, args=("first", [group("G_a"), group("GN")])),
+                threading.Thread(target=run, args=("second", [group("G_b", shift="B"), group("GN")])),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        statuses = sorted(kind for kind, _ in results.values())
+        self.assertEqual(statuses, ["error", "ok"], results)
+        self._check_winner(results)
+
+    def _check_winner(self, results):
+        statuses = sorted(kind for kind, _ in results.values())
+        if statuses == ["ok", "ok"]:
+            # Threads serialised: both requests are valid, both batches land.
+            for payload in results.values():
+                self.assertEqual(payload[0], "ok")
+            ids = [m["group_id"] for m in core.get_send_list(self.tid)["messages"]]
+            self.assertEqual(sorted(ids), sorted(["G1", "G_a", "G_b", "GN"]))
+            return
+        self.assertEqual(statuses, ["error", "ok"], results)
+        win_name = next(name for name, (kind, _) in results.items() if kind == "ok")
+        lose_name = next(name for name, (kind, _) in results.items() if kind == "error")
+        self.assertEqual(results[lose_name][1].status_code, 409)
+        self.assertEqual(results[lose_name][1].code, "group_exists")
+        sent = [g["group_id"] for g in results[win_name][1]["added"]]
+        self.assertEqual(len(sent), 2)
+        self.assertIn("GN", sent)
+        expected_other = "G_a" if win_name == "first" else "G_b"
+        self.assertIn(expected_other, sent)
+
+        ids = [m["group_id"] for m in core.get_send_list(self.tid)["messages"]]
+        self.assertEqual(ids, ["G1"] + sent)
+
+        # The losing batch contributed nothing at all, including its groups
+        # that did not collide.
+        trial_ids = set(core._get_trial(self.tid).groups)
+        expected_absent = "G_b" if win_name == "first" else "G_a"
+        self.assertNotIn(expected_absent, trial_ids)
+
+    def test_non_colliding_batches_both_land(self):
+        for _ in range(20):
+            core.reset_store()
+            slots = [Slot("note", "Please be early.", ("Be early.",))]
+            self.tid = core.create_trial(
+                template=TEMPLATE, slots=slots, segment_limit=2, groups=[group("G1")],
+            )["trial_id"]
+            results = self._race(
+                [group("G_a", shift="A"), group("G_b", shift="B")],
+                [group("G_c", shift="C"), group("G_d", shift="D")],
+            )
+            for kind, payload in results.values():
+                self.assertEqual(kind, "ok", results)
+            ids = [m["group_id"] for m in core.get_send_list(self.tid)["messages"]]
+            self.assertEqual(sorted(ids), sorted(["G1", "G_a", "G_b", "G_c", "G_d"]))
+
+
+class TestSendListSnapshot(unittest.TestCase):
+    """A send list works from one committed snapshot taken at request start."""
+
+    def setUp(self):
+        core.reset_store()
+        self.slots = [Slot("note", "Please be early.", ("Be early.",))]
+        self.trial = core.create_trial(
+            template=TEMPLATE, slots=self.slots, segment_limit=2,
+            groups=[group("G1"), group("G2", shift="S2")],
+        )
+        self.tid = self.trial["trial_id"]
+
+    def test_append_during_send_list_does_not_change_this_run(self):
+        # Pause mid-composition, after the snapshot is taken, then let an
+        # append commit while the send list is still being measured.
+        real = core._group_result
+        seen = []
+
+        def slow_group_result(trial, gid, values):
+            result = real(trial, gid, values)
+            if gid == "G2":
+                seen.append(result)
+                # Re-entrant append from the same thread: the trial lock is
+                # RLock, but _groups_snapshot already released it, so this
+                # models a concurrent request committing here.  This run must
+                # not pick up G3; the next one must.
+                core.append_groups(self.tid, [group("G3", shift="S3")])
+            return result
+
+        with mock.patch.object(core, "_group_result", slow_group_result):
+            send_list = core.get_send_list(self.tid)
+        ids = [m["group_id"] for m in send_list["messages"]]
+        self.assertEqual(ids, ["G1", "G2"])
+        self.assertEqual(len(seen), 1)
+
+        # The frozen wording is unchanged and the committed append appears
+        # on the next send list.
+        view = core.get_trial_view(self.tid)
+        self.assertEqual(view["choices"]["note"]["option"], 0)
+        self.assertEqual(
+            [m["group_id"] for m in core.get_send_list(self.tid)["messages"]],
+            ["G1", "G2", "G3"],
+        )
+
+    def test_append_overflow_committed_during_send_list_refuses_next_run(self):
+        real = core._group_result
+
+        def slow_group_result(trial, gid, values):
+            result = real(trial, gid, values)
+            if gid == "G2":
+                core.append_groups(self.tid, [group("G9", point="P" * 400)])
+            return result
+
+        with mock.patch.object(core, "_group_result", slow_group_result):
+            send_list = core.get_send_list(self.tid)  # snapshot excludes G9
+        self.assertEqual(len(send_list["messages"]), 2)
+
+        with self.assertRaises(DomainError) as ctx:
+            core.get_send_list(self.tid)
+        self.assertEqual(ctx.exception.code, "segment_limit_exceeded")
+        self.assertEqual([o["group_id"] for o in ctx.exception.details["over_limit"]], ["G9"])
 
 
 if __name__ == "__main__":

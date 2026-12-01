@@ -111,7 +111,10 @@ class GroupsAppend(BaseModel):
         }
     )
 
-    groups: list[GroupIn] = Field(min_length=1)
+    groups: list[GroupIn] = Field(
+        min_length=1,
+        description="Groups appended as one atomic batch; any existing id rejects the whole batch",
+    )
 
 
 # ---------------------------------------------------------------------------
